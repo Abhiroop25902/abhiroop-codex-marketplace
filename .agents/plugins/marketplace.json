@@ -1,0 +1,20 @@
+{
+  "name": "abhiroop-codex-marketplace",
+  "interface": {
+    "displayName": "Abhiroop's Codex Marketplace"
+  },
+  "plugins": [
+    {
+      "name": "jev-router",
+      "source": {
+        "source": "local",
+        "path": "./plugins/jev-router"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

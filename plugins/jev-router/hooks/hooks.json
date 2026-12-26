@@ -1,0 +1,30 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"$PLUGIN_ROOT/hooks/router.py\" refresh",
+            "timeout": 15,
+            "async": true
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(?:Agent|(?:(?:collaboration|multi_agent_v1)[._:/]?)?spawn_agent)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"$PLUGIN_ROOT/hooks/router.py\" route",
+            "timeout": 4,
+            "statusMessage": "Checking subagent model"
+          }
+        ]
+      }
+    ]
+  }
+}
