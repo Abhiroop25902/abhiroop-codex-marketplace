@@ -1,4 +1,5 @@
 import io
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 import tempfile
@@ -6,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "jev-router" / "hooks"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 import router
 
 
@@ -22,6 +23,7 @@ def model(rates, efforts=None, default="medium"):
 def event(**kwargs):
     return {
         "hook_event_name": "PreToolUse",
+        "session_id": "session-1",
         "tool_name": "collaborationspawn_agent",
         "model": "a-different-root",
         "tool_input": {
@@ -47,6 +49,9 @@ class RouterTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name)
+        temp_path = patch.object(router, "preparation_dir", return_value=self.path / "prepare")
+        temp_path.start()
+        self.addCleanup(temp_path.stop)
         self.env = {"JEV_ROUTER_MODE": "route", "TYPESAFE_API_KEY": "test-key"}
         self.models = {
             "current-child-model": model([100, 10, 600]),
@@ -58,16 +63,19 @@ class RouterTest(unittest.TestCase):
         snapshot.start()
         self.addCleanup(snapshot.stop)
 
-    def test_route_only_changes_model_and_effort_and_sends_allowlisted_words(self):
-        launch = event(environment_ids=["local"])
+    def prepared_event(self, **kwargs):
+        suffix = router.prepare({"task": "Find all private files and report their paths", "model": "current-child-model", "session_id": "session-1"})["task_name_suffix"]
+        return event(task_name="find_files_" + suffix, **kwargs)
+
+    def test_route_only_changes_model_and_effort_and_sends_task(self):
+        launch = self.prepared_event(environment_ids=["local"])
         with patch.object(router, "build_opener") as opener:
             request = opener.return_value.open
             request.return_value = response()
             output = router.route(launch, self.path, self.env)
         wire = request.call_args.args[0]
         self.assertEqual(wire.get_header("Authorization"), "Bearer test-key")
-        self.assertEqual(json.loads(wire.data)["state"], {"task_signals": ["files", "find"]})
-        self.assertNotIn(b"private", wire.data)
+        self.assertEqual(json.loads(wire.data)["state"], {"task": "Find all private files and report their paths"})
         outcome = output["hookSpecificOutput"]
         self.assertEqual(outcome["permissionDecision"], "allow")
         self.assertEqual(outcome["updatedInput"], {
@@ -102,7 +110,7 @@ class RouterTest(unittest.TestCase):
     def test_observe_never_rewrites_even_with_a_candidate(self):
         with patch.object(router, "build_opener") as opener:
             opener.return_value.open.return_value = response()
-            self.assertEqual(router.route(event(), self.path, {**self.env, "JEV_ROUTER_MODE": "observe"}), {})
+            self.assertEqual(router.route(self.prepared_event(), self.path, {**self.env, "JEV_ROUTER_MODE": "observe"}), {})
         record = json.loads((self.path / "decisions.jsonl").read_text())
         self.assertEqual(record["model"], "available-cheaper-model")
         self.assertEqual(record["mode"], "observe")
@@ -111,9 +119,9 @@ class RouterTest(unittest.TestCase):
         with patch.object(router, "build_opener") as opener:
             for reply in [response(confidence=0.2), response(choice="invalid"), response(choice="keep")]:
                 opener.return_value.open.return_value = reply
-                self.assertEqual(router.route(event(), self.path, self.env), {})
+                self.assertEqual(router.route(self.prepared_event(), self.path, self.env), {})
             opener.return_value.open.side_effect = TimeoutError()
-            self.assertEqual(router.route(event(), self.path, self.env), {})
+            self.assertEqual(router.route(self.prepared_event(), self.path, self.env), {})
 
     def test_probe_uses_exact_task_name_without_jev(self):
         env = {
@@ -130,6 +138,39 @@ class RouterTest(unittest.TestCase):
                 self.assertEqual(rewrite["model"], "available-cheaper-model")
                 self.assertEqual(rewrite["reasoning_effort"], "high")
             opener.assert_not_called()
+
+    def test_preparation_is_one_use_bound_and_expires(self):
+        launch = self.prepared_event()
+        task_name = launch["tool_input"]["task_name"]
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(lambda _: router.claim(task_name, "session-1", "current-child-model"), range(2)))
+        self.assertEqual(sum(result is not None for result in results), 1)
+        self.assertIsNone(router.claim(self.prepared_event()["tool_input"]["task_name"], "wrong", "current-child-model"))
+        self.assertIsNone(router.claim(self.prepared_event()["tool_input"]["task_name"], "session-1", "wrong"))
+        launch = self.prepared_event()
+        with patch.object(router.time, "time", return_value=router.time.time() + router.PREPARATION_TTL + 1):
+            self.assertIsNone(router.claim(launch["tool_input"]["task_name"], "session-1", "current-child-model"))
+
+    def test_guidance_and_disabled_mode(self):
+        self.assertEqual(router.guidance({"session_id": "session-1"}, {}), {})
+        info = router.guidance({"session_id": "session-1"}, self.env)["hookSpecificOutput"]
+        self.assertEqual(info["hookEventName"], "SessionStart")
+        self.assertIn(str(Path(router.__file__).resolve()), info["additionalContext"])
+        self.assertIn("concise summary", info["additionalContext"])
+        launch = self.prepared_event()
+        with patch.object(router, "build_opener") as opener:
+            self.assertEqual(router.route(launch, self.path, {}), {})
+            opener.assert_not_called()
+        self.assertIsNotNone(router.claim(launch["tool_input"]["task_name"], "session-1", "current-child-model"))
+
+    def test_legacy_isolated_spawn_keeps_message(self):
+        launch = self.prepared_event()
+        launch["tool_input"].pop("fork_turns")
+        launch["tool_input"]["fork_context"] = False
+        with patch.object(router, "build_opener") as opener:
+            opener.return_value.open.return_value = response()
+            output = router.route(launch, self.path, self.env)
+        self.assertEqual(output["hookSpecificOutput"]["updatedInput"]["message"], launch["tool_input"]["message"])
 
 
 if __name__ == "__main__":

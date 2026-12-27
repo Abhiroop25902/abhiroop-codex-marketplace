@@ -2,8 +2,13 @@
   "hooks": {
     "SessionStart": [
       {
-        "matcher": "startup|resume",
+        "matcher": "startup|resume|compact|clear",
         "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"$PLUGIN_ROOT/hooks/router.py\" guide",
+            "timeout": 3
+          },
           {
             "type": "command",
             "command": "python3 -B \"$PLUGIN_ROOT/hooks/router.py\" refresh",

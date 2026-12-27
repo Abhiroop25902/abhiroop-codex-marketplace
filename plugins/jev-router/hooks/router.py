@@ -1,9 +1,13 @@
-"""Route eligible Codex child launches without reading session content."""
+"""Route eligible Codex child launches using parent-provided task context."""
 
 import json
 import os
 import re
+import secrets
+import shlex
+import subprocess
 import sys
+import tempfile
 import time
 from http.client import HTTPException
 from pathlib import Path
@@ -18,19 +22,12 @@ SPAWN_NAMES = {
     "Agent", "spawn_agent", "collaboration.spawn_agent", "collaborationspawn_agent",
     "multi_agent_v1.spawn_agent", "multi_agent_v1spawn_agent",
 }
-TASK_NAME = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
-SIGNALS = frozenset("""browse catalog check classify collect compare count docs
-    document entries evidence explore extract fact facts file files find inspect inventory
-    list locate lookup map match measure metadata proof read records references scan
-    search sources summarize summary symbols test tests validate verify""".split())
-COMPLEX_WORK = frozenset("""architecture audit auth authorization build concurrency create
-    debug delete deploy design diagnose edit fix implement incident integration migrate
-    keep patch payment performance pinned production refactor regression release replace review
-    security ship strategy write""".split())
 EFFORTS = ("medium", "high", "low", "minimal", "none")
 MAX_EVENT_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024
 MAX_LOG_BYTES = 1024 * 1024
+PREPARATION_TTL = 300
+TOKEN = re.compile(r"(?:^|_)jv_([a-f0-9]{32})$")
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -66,17 +63,7 @@ def cheaper_models(models, baseline):
     return dict(sorted(candidates.items(), key=lambda item: (item[1][0]["rates"], item[0])))
 
 
-def task_signals(name):
-    if not isinstance(name, str) or len(name) > 80 or not TASK_NAME.fullmatch(name):
-        return []
-    words = set(name.split("_"))
-    signals = sorted(words & SIGNALS)
-    if words & COMPLEX_WORK or len(signals) < 2:
-        return []
-    return signals
-
-
-def classify(signals, candidates, key):
+def classify(task, candidates, key):
     criteria = {"keep": "Use the existing model for ambiguous work, judgment, or uncertain fit."}
     options = {}
     alternatives = list(candidates.items())
@@ -89,14 +76,13 @@ def classify(signals, candidates, key):
         options[option] = (slug, effort)
     body = {
         "model": JEV_MODEL,
-        "state": {"task_signals": signals},
+        "state": {"task": task},
         "questions": {
             "route": {
                 "type": "choice",
                 "instructions": (
-                    "Choose a cheaper model and effort only for clearly bounded evidence "
-                    "gathering or verification that it can likely complete without rework. "
-                    "Use keep when the task signals are insufficient."
+                    "Choose a cheaper model and effort only when it can likely complete "
+                    "the task without rework. Use keep when the task or fit is uncertain."
                 ),
                 "criteria": criteria,
             },
@@ -119,6 +105,76 @@ def classify(signals, candidates, key):
     if not (type(confidence) in (int, float) and 0.70 <= confidence <= 1):
         return None
     return options[choice]
+
+
+def preparation_dir():
+    return Path(tempfile.gettempdir()) / f"jev-router-{getattr(os, 'getuid', lambda: 'user')()}"
+
+
+def prepare(data):
+    task, model, session_id = (data.get(key) for key in ("task", "model", "session_id"))
+    if not all(isinstance(value, str) and value.strip() for value in (task, model, session_id)):
+        return {}
+    if len(task.encode()) > 65536 or len(model) > 256 or len(session_id) > 256:
+        return {}
+    directory = preparation_dir()
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not directory.is_dir() or directory.is_symlink() or info.st_mode & 0o077:
+        return {}
+    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+        return {}
+    for path in directory.glob("*.json"):
+        try:
+            if time.time() - path.stat().st_mtime > PREPARATION_TTL:
+                path.unlink()
+        except OSError:
+            pass
+    token = secrets.token_hex(16)
+    path = directory / f"{token}.json"
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+        json.dump({"task": task, "model": model, "session_id": session_id, "created": time.time()}, stream)
+    return {"task_name_suffix": f"jv_{token}"}
+
+
+def claim(task_name, session_id, model):
+    if not isinstance(task_name, str) or not isinstance(session_id, str) or not session_id:
+        return None
+    match = TOKEN.search(task_name)
+    if not match:
+        return None
+    source = preparation_dir() / f"{match.group(1)}.json"
+    claimed = source.with_name(f"{match.group(1)}.{secrets.token_hex(8)}.claimed")
+    try:
+        os.rename(source, claimed)
+        try:
+            data = json.loads(claimed.read_text())
+        finally:
+            claimed.unlink(missing_ok=True)
+        age = time.time() - data["created"]
+        if data["session_id"] != session_id or data["model"] != model or not 0 <= age <= PREPARATION_TTL:
+            return None
+        return data["task"] if isinstance(data["task"], str) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def guidance(event, env):
+    session_id = event.get("session_id") if isinstance(event, dict) else None
+    if env.get("JEV_ROUTER_MODE") not in ("route", "observe") or not isinstance(session_id, str) or not session_id:
+        return {}
+    helper = str(Path(__file__).resolve())
+    command = subprocess.list2cmdline(["python3", "-B", helper, "prepare"]) if os.name == "nt" else shlex.join(["python3", "-B", helper, "prepare"])
+    instructions = (
+        "Jev Router can assess eligible isolated subagent tasks. For a spawn you already "
+        "intend to launch with fork_turns=none and an explicit model, invoke "
+        f"{command} with JSON on stdin containing session_id={json.dumps(session_id)}, "
+        "model (the explicit child model), and task (a concise summary of the child task's "
+        "goal, scope and checks). Append the returned task_name_suffix to task_name with an underscore. "
+        "Send the complete original instructions in message. If preparation fails, launch "
+        "normally. The prepared task is sent to TypeSafe."
+    )
+    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": instructions}}
 
 
 def log_decision(data_dir, mode, original, choice, started):
@@ -172,8 +228,11 @@ def route(event, data_dir, env):
         choice = (target, effort)
     else:
         key = env.get("TYPESAFE_API_KEY")
-        signals = task_signals(args.get("task_name"))
-        if not key or not signals:
+        task_name = args.get("task_name")
+        if not key or not isinstance(task_name, str) or task_name.startswith("keep_"):
+            return {}
+        task = claim(task_name, event.get("session_id"), original)
+        if not task:
             return {}
         snapshot = catalog.read_snapshot(data_dir)
         models = (snapshot or {}).get("models", {})
@@ -184,7 +243,7 @@ def route(event, data_dir, env):
         if not candidates:
             return {}
         try:
-            choice = classify(signals, candidates, key)
+            choice = classify(task, candidates, key)
         except (HTTPException, KeyError, OSError, TypeError, ValueError):
             choice = None
     log_decision(data_dir, mode, original, choice, started)
@@ -215,6 +274,12 @@ def main():
             event = sys.stdin.buffer.read(MAX_EVENT_BYTES + 1)
             if len(event) <= MAX_EVENT_BYTES:
                 result = route(json.loads(event), Path(data_dir), os.environ)
+        elif command in (["prepare"], ["guide"]):
+            event = sys.stdin.buffer.read(MAX_EVENT_BYTES + 1)
+            if len(event) <= MAX_EVENT_BYTES:
+                data = json.loads(event)
+                if isinstance(data, dict):
+                    result = prepare(data) if command == ["prepare"] else guidance(data, os.environ)
     except Exception:
         # Router failure should leave Codex's requested launch intact.
         result = {}

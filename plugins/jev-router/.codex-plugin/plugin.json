@@ -1,6 +1,6 @@
 {
   "name": "jev-router",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Suggest lower-cost Codex subagents for scoped jobs using TypeSafe Jev.",
   "author": {
     "name": "Abhiroop Mukherjee"
@@ -8,7 +8,7 @@
   "interface": {
     "displayName": "Jev Router",
     "shortDescription": "Route suitable jobs to lower-cost Codex subagents.",
-    "longDescription": "Compare current Codex model rates, ask TypeSafe Jev about a small task label, and preserve the requested subagent when evidence is incomplete.",
+    "longDescription": "Compare Standard Codex model rates, ask TypeSafe Jev about a task summary, and preserve the requested subagent when evidence is incomplete.",
     "category": "Productivity"
   }
 }
