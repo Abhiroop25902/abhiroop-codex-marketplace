@@ -10,7 +10,7 @@ Jev Router asks TypeSafe's Jev to choose a suitable lower-cost model for eligibl
 codex plugin add jev-router@abhiroop-codex-marketplace
 ```
 
-Use Standard Codex speed. Python 3.10 or later must be on the local Codex process's PATH to run the plugin's hooks. The plugin uses Python's standard library.
+The hooks require Python 3.10+ on the Codex process's `PATH`. No extra Python packages are needed.
 
 ## Configure Jev Router
 
@@ -18,9 +18,10 @@ Add the following to `~/.codex/.env`:
 
 ```dotenv
 TYPESAFE_API_KEY=your_typesafe_api_key
+JEV_ROUTER_MODE=observe
 ```
 
-Replace the placeholder with your TypeSafe API key. Choose a routing mode by adding `JEV_ROUTER_MODE` to the same file.
+Replace the placeholder with your TypeSafe API key and choose a routing mode.
 
 | `JEV_ROUTER_MODE` | Behavior |
 | --- | --- |
@@ -28,19 +29,15 @@ Replace the placeholder with your TypeSafe API key. Choose a routing mode by add
 | `observe` | Ask Jev about eligible calls, record the proposed route locally, and keep the requested model. TypeSafe API usage may incur charges. |
 | `route` | Ask Jev about eligible calls and apply a qualifying lower-cost route. TypeSafe API usage may incur charges. |
 
-For example, to enable observation mode, add:
-
-```dotenv
-JEV_ROUTER_MODE=observe
-```
-
 Fully restart the desktop app or IDE extension after editing `.env`, then open a fresh local Codex session. Review and trust the plugin hooks in **Settings → Hooks** on desktop or with `/hooks` in the CLI. Restart again after changing the key or mode so the Codex process loads the new values.
 
 ## How routing works
 
 If you choose `observe`, review the proposed choices in the plugin data directory and compare them with fixed-role results before switching to `route`. A synchronous call has a short timeout and leaves the spawn alone on error or uncertainty.
 
-Jev receives a task summary prepared by the parent along with public model descriptions. That summary can contain project information and is sent to TypeSafe. The preparation can also appear in the parent session's tool history and a temporary local file. Decision logs do not contain task text or API keys. The plugin considers isolated subagent spawns with an explicit model. It preserves named roles, non-isolated forks, spawns without an identifiable requested model, and cases without reliable rates or a supported effort. To pin the model for a one-off spawn, ask Codex to prefix its task name with `keep_`.
+Jev receives a task summary prepared by the parent along with public model descriptions. The summary can include relevant parent context and is sent to TypeSafe. The preparation can also appear in the parent session's tool history and a temporary local file. Decision logs do not contain task text or API keys.
+
+The plugin considers isolated subagent spawns with an explicit model. Subagents that inherit conversation history keep their Codex model and effort, and the plugin sends no context to TypeSafe for those launches. The plugin also preserves named roles, spawns without an identifiable requested model, and cases without reliable rates or a supported effort. To pin the model for a one-off spawn, ask Codex to prefix its task name with `keep_`.
 
 The preparation step needs a writable temporary directory. In a read-only sandbox, the spawn continues with its requested model if preparation cannot create the temporary record. Unused records expire after five minutes and are removed during a later preparation.
 
