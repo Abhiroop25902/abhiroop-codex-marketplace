@@ -101,6 +101,10 @@ def valid_model(slug, model):
         return False
     name, description = model.get("name"), model.get("description")
     efforts, rates = model.get("efforts"), model.get("rates")
+    window = model.get("context_window", 0)
+    max_window = model.get("max_context_window", window)
+    percent = model.get("effective_context_window_percent", 100)
+    modalities = model.get("input_modalities", [])
     return (
         isinstance(name, str) and 0 < len(name) <= 150
         and isinstance(description, str) and len(description) <= 1_000
@@ -108,6 +112,10 @@ def valid_model(slug, model):
         and all(isinstance(effort, str) and re.fullmatch(r"[a-z0-9_-]{1,30}", effort) for effort in efforts)
         and model.get("default_effort") in efforts
         and isinstance(rates, list) and len(rates) == 3 and all(map(valid_number, rates))
+        and type(window) is int and window >= 0
+        and type(max_window) is int and max_window >= window
+        and type(percent) is int and 0 < percent <= 100
+        and isinstance(modalities, list) and all(isinstance(modality, str) for modality in modalities)
     )
 
 
@@ -172,14 +180,23 @@ def join_catalog(catalog, rates):
             "efforts": [effort.get("effort") for effort in efforts if isinstance(effort, dict)],
             "rates": candidates[0],
             "default_effort": entry.get("default_reasoning_level"),
+            "multi_agent_version": entry["multi_agent_version"],
+            "input_modalities": modalities,
+            "effective_context_window_percent": entry.get("effective_context_window_percent", 100),
         }
+        window = entry.get("context_window")
+        maximum = entry.get("max_context_window")
+        if type(window) is int and window > 0:
+            record["context_window"] = window
+            record["max_context_window"] = maximum if type(maximum) is int and maximum >= window else window
         if valid_model(slug, record):
             models[slug] = record
     return models
 
 
 def refresh(data_dir: Path) -> bool:
-    if read_snapshot(data_dir) is not None:
+    previous = read_snapshot(data_dir)
+    if previous and all("multi_agent_version" in model for model in previous["models"].values()):
         return True
     temporary = None
     try:

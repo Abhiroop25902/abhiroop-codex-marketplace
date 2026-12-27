@@ -97,6 +97,38 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(catalog.read_snapshot(self.data))
         self.assertEqual(path.read_bytes(), old_contents)
 
+    def test_refresh_upgrades_fresh_legacy_snapshot_with_history_metadata(self):
+        compatibility = {
+            "multi_agent_version": "v2",
+            "context_window": 128_000,
+            "max_context_window": 256_000,
+            "effective_context_window_percent": 95,
+            "input_modalities": ["text", "image"],
+        }
+        self.save_catalog(
+            preset("gpt-99-fox", "GPT-99 Fox", **compatibility),
+            preset("gpt-99-eel", "GPT-99 Eel", input_modalities=["image"]),
+        )
+        self.data.mkdir()
+        path = self.data / catalog.SNAPSHOT_NAME
+        legacy = {
+            "name": "GPT-99 Fox", "description": "Published model description",
+            "efforts": ["medium"], "rates": [5, 1, 25], "default_effort": "medium",
+        }
+        path.write_text(json.dumps({"fetched_at": self.now - 1, "models": {"gpt-99-fox": legacy}}))
+        self.assertIsNotNone(catalog.read_snapshot(self.data))
+
+        payload = price_document(
+            ("GPT-99 Fox", "5 credits", "1 credit", "25 credits"),
+            ("GPT-99 Eel", "2 credits", "1 credit", "10 credits"),
+        )
+        with patch.object(catalog, "urlopen", return_value=io.BytesIO(payload)) as fetch:
+            self.assertTrue(catalog.refresh(self.data))
+            fetch.assert_called_once()
+        models = catalog.read_snapshot(self.data)["models"]
+        self.assertEqual(set(models), {"gpt-99-fox"})
+        self.assertEqual({field: models["gpt-99-fox"][field] for field in compatibility}, compatibility)
+
     def test_ambiguous_rates_and_unpriced_models_are_excluded(self):
         pricing = price_document(
             ("GPT-99 Fox", "1 credit", "0 credits", "5 credits"),

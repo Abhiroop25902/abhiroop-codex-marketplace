@@ -1,6 +1,6 @@
 {
   "name": "jev-router",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Suggest lower-cost Codex subagents for scoped jobs using TypeSafe Jev.",
   "skills": "./skills/",
   "author": {

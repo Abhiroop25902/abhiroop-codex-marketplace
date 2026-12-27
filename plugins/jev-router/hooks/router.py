@@ -43,7 +43,7 @@ def allowable_rates(rates):
     )
 
 
-def cheaper_models(models, baseline):
+def cheaper_models(models, baseline, parent=None):
     if not allowable_rates(baseline):
         return {}
     candidates = {}
@@ -53,6 +53,8 @@ def cheaper_models(models, baseline):
             continue
         if any(candidate > original for candidate, original in zip(rates, baseline)):
             continue
+        if parent is not None and not supports_history(model, parent):
+            continue
         supported = model.get("efforts", [])
         default = model.get("default_effort")
         effort = default if default in EFFORTS and default in supported else next(
@@ -61,6 +63,25 @@ def cheaper_models(models, baseline):
         if effort is not None:
             candidates[slug] = (model, effort)
     return dict(sorted(candidates.items(), key=lambda item: (item[1][0]["rates"], item[0])))
+
+
+def supports_history(model, parent):
+    window = parent.get("context_window")
+    candidate_window = model.get("context_window", 0)
+    parent_max = parent.get("max_context_window", window)
+    candidate_max = model.get("max_context_window", candidate_window)
+    parent_percent = parent.get("effective_context_window_percent", 100)
+    candidate_percent = model.get("effective_context_window_percent", 100)
+    modalities = parent.get("input_modalities")
+    return (
+        parent.get("multi_agent_version") in ("v2", "v3")
+        and model.get("multi_agent_version") == parent["multi_agent_version"]
+        and type(window) is int and window > 0
+        and candidate_window * candidate_percent >= window * parent_percent
+        and candidate_max * candidate_percent >= parent_max * parent_percent
+        and bool(modalities)
+        and all(modality in model.get("input_modalities", []) for modality in modalities)
+    )
 
 
 def classify(task, candidates, key):
@@ -113,9 +134,11 @@ def preparation_dir():
 
 def prepare(data):
     task, model, session_id = (data.get(key) for key in ("task", "model", "session_id"))
-    if not all(isinstance(value, str) and value.strip() for value in (task, model, session_id)):
+    if not all(isinstance(value, str) and value.strip() for value in (task, session_id)):
         return {}
-    if len(task.encode()) > 65536 or len(model) > 256 or len(session_id) > 256:
+    if "model" in data and not (isinstance(model, str) and model.strip() and len(model) <= 256):
+        return {}
+    if len(task.encode()) > 65536 or len(session_id) > 256:
         return {}
     directory = preparation_dir()
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -161,19 +184,18 @@ def claim(task_name, session_id, model):
 
 def guidance(event, env):
     session_id = event.get("session_id") if isinstance(event, dict) else None
-    if env.get("JEV_ROUTER_MODE") not in ("route", "observe") or not isinstance(session_id, str) or not session_id:
+    if env.get("JEV_ROUTER_MODE") != "route" or not isinstance(session_id, str) or not session_id:
         return {}
     helper = str(Path(__file__).resolve())
     command = subprocess.list2cmdline(["python3", "-B", helper, "prepare"]) if os.name == "nt" else shlex.join(["python3", "-B", helper, "prepare"])
     instructions = (
         "When already delegating, prefer an isolated subagent if a short brief is enough. "
         "Keep inherited history when the task needs it. See the jev-router:route-subagents skill. "
-        "For an eligible spawn with fork_turns=none and an explicit model, invoke "
+        "For an eligible spawn with an explicit model or a configured routing baseline, invoke "
         f"{command} with JSON on stdin containing session_id={json.dumps(session_id)}, "
-        "model (the explicit child model), and task (a concise summary of the child task's "
-        "goal, scope and checks). Append the returned task_name_suffix to task_name with an underscore. "
-        "Send the complete original instructions in message. If preparation fails, launch "
-        "normally. The prepared task is sent to TypeSafe."
+        "and task (a concise routing summary for TypeSafe). Include model only if the spawn "
+        "specifies a model. Append the returned task_name_suffix to task_name with an underscore. "
+        "Send the complete original instructions in message. If preparation fails, launch normally."
     )
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": instructions}}
 
@@ -202,7 +224,7 @@ def log_decision(data_dir, mode, original, choice, started):
 def route(event, data_dir, env):
     started = time.monotonic()
     mode = env.get("JEV_ROUTER_MODE", "off")
-    if mode not in ("observe", "route", "probe") or not isinstance(event, dict):
+    if mode not in ("route", "probe") or not isinstance(event, dict):
         return {}
     tool_name = event.get("tool_name")
     args = event.get("tool_input")
@@ -212,16 +234,21 @@ def route(event, data_dir, env):
         return {}
     if args.get("agent_type") or args.get("service_tier") not in (None, "standard", "default"):
         return {}
-    is_v2 = args.get("fork_turns") == "none" and "fork_context" not in args
+    fork_turns = args.get("fork_turns", "all")
+    is_v2 = "fork_context" not in args and fork_turns in ("all", "none")
     is_v1 = args.get("fork_context") is False and "fork_turns" not in args
     if not (is_v2 or is_v1):
         return {}
-    original = args.get("model")
-    if not isinstance(original, str) or not original:
+    requested = args.get("model")
+    if "model" in args and not (isinstance(requested, str) and requested.strip()):
         return {}
+    parent_model = event.get("model")
+    if not isinstance(parent_model, str):
+        parent_model = None
     if mode == "probe":
         if not is_v2 or args.get("task_name") != "jev_router_probe":
             return {}
+        original = requested or parent_model
         target = env.get("JEV_ROUTER_PROBE_MODEL", "")
         effort = env.get("JEV_ROUTER_PROBE_EFFORT")
         if target == original or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,99}", target) or effort not in EFFORTS:
@@ -232,23 +259,29 @@ def route(event, data_dir, env):
         task_name = args.get("task_name")
         if not key or not isinstance(task_name, str) or task_name.startswith("keep_"):
             return {}
-        task = claim(task_name, event.get("session_id"), original)
-        if not task:
+        # The hook reports the parent model, but cannot tell us the effective Codex subagent default.
+        baseline = env.get("JEV_ROUTER_SUBAGENT_BASELINE")
+        original = requested or (parent_model if baseline == "inherit" else baseline)
+        if not original:
             return {}
         snapshot = catalog.read_snapshot(data_dir)
         models = (snapshot or {}).get("models", {})
         source = models.get(original)
         if not source:
             return {}
-        candidates = cheaper_models(models, source.get("rates"))
+        parent = models.get(parent_model, {}) if is_v2 and fork_turns == "all" else None
+        candidates = cheaper_models(models, source.get("rates"), parent)
         if not candidates:
+            return {}
+        task = claim(task_name, event.get("session_id"), requested)
+        if not task:
             return {}
         try:
             choice = classify(task, candidates, key)
         except (HTTPException, KeyError, OSError, TypeError, ValueError):
             choice = None
     log_decision(data_dir, mode, original, choice, started)
-    if not choice or mode == "observe":
+    if not choice:
         return {}
     return {
         "hookSpecificOutput": {
@@ -267,7 +300,7 @@ def main():
         if (
             command == ["refresh"]
             and data_dir
-            and os.environ.get("JEV_ROUTER_MODE") in ("observe", "route")
+            and os.environ.get("JEV_ROUTER_MODE") == "route"
             and os.environ.get("TYPESAFE_API_KEY")
         ):
             result = {"refreshed": catalog.refresh(Path(data_dir))}
