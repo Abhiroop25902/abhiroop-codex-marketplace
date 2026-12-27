@@ -152,11 +152,18 @@ class RouterTest(unittest.TestCase):
             self.assertIsNone(router.claim(launch["tool_input"]["task_name"], "session-1", "current-child-model"))
 
     def test_guidance_and_disabled_mode(self):
-        self.assertEqual(router.guidance({"session_id": "session-1"}, {}), {})
-        info = router.guidance({"session_id": "session-1"}, self.env)["hookSpecificOutput"]
-        self.assertEqual(info["hookEventName"], "SessionStart")
-        self.assertIn(str(Path(router.__file__).resolve()), info["additionalContext"])
-        self.assertIn("concise summary", info["additionalContext"])
+        start = {"session_id": "session-1"}
+        for mode in ("off", "observe", "route", "probe"):
+            with self.subTest(mode=mode):
+                output = router.guidance(start, {"JEV_ROUTER_MODE": mode})
+                if mode in ("off", "probe"):
+                    self.assertEqual(output, {})
+                    continue
+                info = output["hookSpecificOutput"]
+                self.assertEqual(info["hookEventName"], "SessionStart")
+                self.assertIn(str(Path(router.__file__).resolve()), info["additionalContext"])
+                self.assertIn('session_id="session-1"', info["additionalContext"])
+                self.assertIn("jev-router:route-subagents", info["additionalContext"])
         launch = self.prepared_event()
         with patch.object(router, "build_opener") as opener:
             self.assertEqual(router.route(launch, self.path, {}), {})

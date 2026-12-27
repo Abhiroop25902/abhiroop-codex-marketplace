@@ -166,8 +166,9 @@ def guidance(event, env):
     helper = str(Path(__file__).resolve())
     command = subprocess.list2cmdline(["python3", "-B", helper, "prepare"]) if os.name == "nt" else shlex.join(["python3", "-B", helper, "prepare"])
     instructions = (
-        "Jev Router can assess eligible isolated subagent tasks. For a spawn you already "
-        "intend to launch with fork_turns=none and an explicit model, invoke "
+        "When already delegating, prefer an isolated subagent if a short brief is enough. "
+        "Keep inherited history when the task needs it. See the jev-router:route-subagents skill. "
+        "For an eligible spawn with fork_turns=none and an explicit model, invoke "
         f"{command} with JSON on stdin containing session_id={json.dumps(session_id)}, "
         "model (the explicit child model), and task (a concise summary of the child task's "
         "goal, scope and checks). Append the returned task_name_suffix to task_name with an underscore. "

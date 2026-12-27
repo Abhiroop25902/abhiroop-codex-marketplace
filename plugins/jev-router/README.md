@@ -33,6 +33,8 @@ Fully restart the desktop app or IDE extension after editing `.env`, then open a
 
 ## How routing works
 
+Use `jev-router:route-subagents` from the skill picker for help deciding when to use an isolated subagent, preparing an eligible launch, and checking its result. Codex reads the skill when it selects it. In `observe` or `route` mode, the trusted startup hook adds a short reminder and the preparation command for that session. Review the hooks again after an update changes a hook script.
+
 If you choose `observe`, review the proposed choices in the plugin data directory and compare them with fixed-role results before switching to `route`. A synchronous call has a short timeout and leaves the spawn alone on error or uncertainty.
 
 Jev receives a task summary prepared by the parent along with public model descriptions. The summary can include relevant parent context and is sent to TypeSafe. The preparation can also appear in the parent session's tool history and a temporary local file. Decision logs do not contain task text or API keys.
