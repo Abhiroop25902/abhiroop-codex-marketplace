@@ -48,7 +48,9 @@ Use `jev-router:route-subagents` from the skill picker for help preparing an eli
 
 A synchronous TypeSafe call has a short timeout. Codex proceeds with its original launch if Jev chooses `keep`, times out, or returns an uncertain result.
 
-Jev receives a separate task summary and public model descriptions. Codex keeps the full child brief in the spawn, which Desktop can send to the hook as an opaque value. When preparing a summary for a spawn that omits `model`, omit the model from the preparation payload too. The summary can appear in the parent session's tool history and a temporary local file. Decision logs contain model choices and timing only.
+Jev receives a separate task summary, a capability guide, and Standard token rates for the baseline and eligible alternatives. Include the task's scope and required checks so Jev can judge the work across model tiers. Codex keeps the full child brief in the spawn, which Desktop can send to the hook as an opaque value. When preparing a summary for a spawn that omits `model`, omit the model from the preparation payload too. The summary can appear in the parent session's tool history and a temporary local file. Decision logs contain model choices and timing only.
+
+Jev chooses a model or keeps the original launch. The router assigns each alternative Ultra when the catalog supports it, otherwise Max. A model needs at least one of those efforts to be eligible. Ultra can delegate additional work, which can affect total usage.
 
 On Desktop builds that support model overrides for full-history forks, Jev preserves the fork setting, including Codex v2's default of full history when `fork_turns` is omitted. For these launches it considers models on the same subagent backend with at least the parent's published context capacity and input modalities. A smaller context window can rule out a model even when its rates are lower. The plugin skips named roles, unsupported speed tiers, and launches whose comparison model cannot be established. To pin a launch, prefix its task name with `keep_`.
 

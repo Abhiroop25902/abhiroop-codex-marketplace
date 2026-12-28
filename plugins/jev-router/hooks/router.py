@@ -29,12 +29,36 @@ SPAWN_NAMES = {
     "Agent", "spawn_agent", "collaboration.spawn_agent", "collaborationspawn_agent",
     "multi_agent_v1.spawn_agent", "multi_agent_v1spawn_agent",
 }
-EFFORTS = ("medium", "high", "low", "minimal", "none")
+ROUTING_EFFORTS = ("ultra", "max")
+PROBE_EFFORTS = ("none", "minimal", "low", "medium", "high", "max", "ultra")
 MAX_EVENT_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024
 MAX_LOG_BYTES = 1024 * 1024
 PREPARATION_TTL = 300
 TOKEN = re.compile(r"(?:^|_)jv_([a-f0-9]{32})$")
+
+ROUTING_INSTRUCTIONS = (
+    "Choose the lowest-cost compatible model that is likely to complete the stated work "
+    "accurately at its assigned reasoning effort. Judge the scope, ambiguity, dependencies, "
+    "and verification required. A coding task can fit any tier.\n\n"
+    "Luna fits focused coding work with a clear target and an easy way to verify the result. "
+    "Examples include finding call sites, auditing project metadata, checking a specific test "
+    "failure, and making a small edit with clear acceptance criteria.\n\n"
+    "Terra fits scoped work that needs more synthesis across related files or evidence. "
+    "Examples include reviewing a patch within one component, comparing an implementation "
+    "with its tests, and diagnosing a localized UI issue from code and screenshots.\n\n"
+    "Sol fits work that requires coordinating changes across several components or resolving "
+    "meaningful ambiguity before implementing and verifying a fix. Examples include tracing "
+    "a bug across module boundaries and carrying out a multi-file change with integration tests.\n\n"
+    "Astra fits demanding work with sustained reasoning across systems or several plausible "
+    "explanations that are expensive to distinguish. Examples include tracing an intermittent "
+    "failure across services and evaluating a complex migration with significant correctness tradeoffs.\n\n"
+    "Use a higher tier when the brief gives a concrete reason the cheaper option may miss "
+    "the required result. Consider the published rates and the likely cost of rework.\n\n"
+    "Each alternative has a fixed reasoning effort. Max uses deeper reasoning. Ultra can also "
+    "delegate work and add usage. Rates are Standard Codex credits per million tokens, in order "
+    "of uncached input / cached input / output."
+)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -63,10 +87,7 @@ def cheaper_models(models, baseline, parent=None):
         if parent is not None and not supports_history(model, parent):
             continue
         supported = model.get("efforts", [])
-        default = model.get("default_effort")
-        effort = default if default in EFFORTS and default in supported else next(
-            (level for level in EFFORTS if level in supported), None,
-        )
+        effort = next((level for level in ROUTING_EFFORTS if level in supported), None)
         if effort is not None:
             candidates[slug] = (model, effort)
     return dict(sorted(candidates.items(), key=lambda item: (item[1][0]["rates"], item[0])))
@@ -91,16 +112,27 @@ def supports_history(model, parent):
     )
 
 
-def classify(task, candidates, key):
-    criteria = {"keep": "Use the existing model for ambiguous work, judgment, or uncertain fit."}
+def format_rates(rates):
+    return " / ".join(str(rate).removesuffix(".0") for rate in rates)
+
+
+def classify(task, candidates, key, *, original, original_rates, original_effort=None):
+    keep_effort = f" with {original_effort} reasoning effort" if original_effort else ""
+    criteria = {
+        "keep": (
+            f"Keep {original}{keep_effort}. Rates: {format_rates(original_rates)}. "
+            "Use when no cheaper option is likely to meet the task requirements."
+        ),
+    }
     options = {}
     alternatives = list(candidates.items())
     if len(alternatives) > 4:
         alternatives = alternatives[:2] + alternatives[-2:]
     for index, (slug, (model, effort)) in enumerate(alternatives, start=1):
         option = f"option_{index}"
-        description = " ".join(model.get("description", "").split())[:180]
-        criteria[option] = f"{slug} with {effort} reasoning effort. {description}"
+        criteria[option] = (
+            f"{slug} with fixed {effort} reasoning effort. Rates: {format_rates(model['rates'])}."
+        )
         options[option] = (slug, effort)
     body = {
         "model": JEV_MODEL,
@@ -108,10 +140,7 @@ def classify(task, candidates, key):
         "questions": {
             "route": {
                 "type": "choice",
-                "instructions": (
-                    "Choose a cheaper model and effort only when it can likely complete "
-                    "the task without rework. Use keep when the task or fit is uncertain."
-                ),
+                "instructions": ROUTING_INSTRUCTIONS,
                 "criteria": criteria,
             },
         },
@@ -269,8 +298,9 @@ def guidance(event, env):
         "Keep inherited history when the task needs it. See the jev-router:route-subagents skill. "
         "For an eligible spawn that specifies a model or uses the parent's model by default, invoke "
         f"{command} with JSON on stdin containing session_id={json.dumps(session_id)}, "
-        "and task (a concise routing summary for TypeSafe). Include model only if the spawn "
-        "specifies a model. Append the returned task_name_suffix to task_name with an underscore. "
+        "and task (a concise routing summary for TypeSafe with scope and required checks). "
+        "Include model only if the spawn specifies a model. "
+        "Append the returned task_name_suffix to task_name with an underscore. "
         "Send the complete original instructions in message. If preparation fails, launch normally."
     )
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": instructions}}
@@ -327,7 +357,7 @@ def route(event, data_dir, env):
         original = requested or parent_model
         target = env.get("JEV_ROUTER_PROBE_MODEL", "")
         effort = env.get("JEV_ROUTER_PROBE_EFFORT")
-        if target == original or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,99}", target) or effort not in EFFORTS:
+        if target == original or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,99}", target) or effort not in PROBE_EFFORTS:
             return {}
         choice = (target, effort)
     else:
@@ -347,14 +377,21 @@ def route(event, data_dir, env):
         if not source:
             return {}
         parent = models.get(parent_model, {}) if is_v2 and fork_turns == "all" else None
-        candidates = cheaper_models(models, source.get("rates"), parent)
+        original_rates = source.get("rates")
+        candidates = cheaper_models(models, original_rates, parent)
         if not candidates:
             return {}
         task = claim(task_name, event.get("session_id"), requested)
         if not task:
             return {}
+        original_effort = args.get("reasoning_effort")
+        if original_effort not in source["efforts"]:
+            original_effort = None
         try:
-            choice = classify(task, candidates, key)
+            choice = classify(
+                task, candidates, key, original=original, original_rates=original_rates,
+                original_effort=original_effort,
+            )
         except (HTTPException, KeyError, OSError, TypeError, ValueError):
             choice = None
     log_decision(data_dir, mode, original, choice, started)

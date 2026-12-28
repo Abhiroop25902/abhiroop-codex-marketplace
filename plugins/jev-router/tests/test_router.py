@@ -43,10 +43,10 @@ def event(**kwargs):
     }
 
 
-def response(choice="option_1", probability=0.95, confidence=0.85):
+def response(choice="option_1", probability=0.95, confidence=0.85, **fields):
     return io.BytesIO(json.dumps({"answers": {"route": {
         "type": "choice", "choice": choice, "confidence": confidence,
-        "probabilities": {choice: probability},
+        "probabilities": {choice: probability}, **fields,
     }}}).encode())
 
 
@@ -74,9 +74,9 @@ class RouterTest(unittest.TestCase):
         self.addCleanup(system_config.stop)
         self.models = {
             "current-child-model": model([100, 10, 600]),
-            "available-cheaper-model": model([20, 2, 120], ["high"], "high"),
-            "cheap-input-only": model([5, 1, 900]),
-            "costs-the-same": model([100, 10, 600]),
+            "available-cheaper-model": model([20, 2, 120], ["high", "max", "ultra"], "high"),
+            "cheap-input-only": model([5, 1, 900], ["max"], "max"),
+            "costs-the-same": model([100, 10, 600], ["max"], "max"),
         }
         snapshot = patch.object(router.catalog, "read_snapshot", return_value={"models": self.models})
         snapshot.start()
@@ -99,7 +99,11 @@ class RouterTest(unittest.TestCase):
         return launch
 
     def test_route_only_changes_model_and_effort_and_sends_task(self):
-        self.user_config.write_text('model = "current-child-model"\n[agents]\nmax_threads = 4\n')
+        self.user_config.write_text(
+            'model = "current-child-model"\nmodel_reasoning_effort = "medium"\n[agents]\nmax_threads = 4\n'
+        )
+        explicit_model_only = self.prepared_event(environment_ids=["local"])
+        del explicit_model_only["tool_input"]["reasoning_effort"]
         full_history = self.prepared_event_with_default_model(environment_ids=["local"])
         del full_history["tool_input"]["fork_turns"]
         cases = [
@@ -107,13 +111,17 @@ class RouterTest(unittest.TestCase):
                 self.prepared_event(environment_ids=["local"]),
                 {**self.env, "JEV_ROUTER_SUBAGENT_BASELINE": "unknown-model"},
             ),
+            (explicit_model_only, self.env),
             (self.prepared_event_with_default_model(environment_ids=["local"]), self.env),
             (full_history, self.env),
         ]
         for launch, env in cases:
             args = launch["tool_input"]
             with (
-                self.subTest(model_in_spawn="model" in args, fork_turns=args.get("fork_turns")),
+                self.subTest(
+                    model_in_spawn="model" in args, effort=args.get("reasoning_effort"),
+                    fork_turns=args.get("fork_turns"),
+                ),
                 patch.object(router, "build_opener") as opener,
             ):
                 if "model" not in args and sys.version_info < (3, 11):
@@ -125,19 +133,57 @@ class RouterTest(unittest.TestCase):
                 wire = request.call_args.args[0]
                 self.assertEqual(wire.get_header("Authorization"), "Bearer test-key")
                 body = wire.data.decode()
-                self.assertEqual(json.loads(body)["state"], {"task": TASK})
+                payload = json.loads(body)
+                self.assertEqual(payload["state"], {"task": TASK})
+                keep = payload["questions"]["route"]["criteria"]["keep"]
+                self.assertIn("current-child-model", keep)
+                self.assertIn("100 / 10 / 600", keep)
+                if "reasoning_effort" in args:
+                    self.assertIn("high reasoning effort", keep)
+                else:
+                    self.assertNotIn("reasoning effort", keep)
                 self.assertNotIn(args["message"], body)
                 self.assertNotIn(args["task_name"], body)
                 self.assertNotIn(launch["cwd"], body)
                 outcome = output["hookSpecificOutput"]
                 self.assertEqual(outcome["permissionDecision"], "allow")
                 self.assertEqual(outcome["updatedInput"], {
-                    **args, "model": "available-cheaper-model", "reasoning_effort": "high",
+                    **args, "model": "available-cheaper-model", "reasoning_effort": "ultra",
                 })
         log = (self.path / "decisions.jsonl").read_text()
         self.assertNotIn("private", log)
         self.assertNotIn(TASK, log)
         self.assertNotIn("test-key", log)
+
+    def test_type_safe_selects_a_model_at_locally_fixed_effort(self):
+        self.models["max-effort-model"] = model([30, 2.5, 90], ["medium", "max"])
+        self.models["unsupported-effort-model"] = model([10, 1, 60])
+        for option, slug, effort, rates in (
+            ("option_1", "available-cheaper-model", "ultra", "20 / 2 / 120"),
+            ("option_2", "max-effort-model", "max", "30 / 2.5 / 90"),
+        ):
+            with self.subTest(effort=effort), patch.object(router, "build_opener") as opener:
+                request = opener.return_value.open
+                request.return_value = response(option, effort="low", reasoning_effort="low")
+                output = router.route(self.prepared_event(), self.path, self.env)
+                question = json.loads(request.call_args.args[0].data)["questions"]["route"]
+                instructions = question["instructions"]
+                for tier, scope in (
+                    ("Luna", "focused"), ("Terra", "synthesis"),
+                    ("Sol", "ambiguity"), ("Astra", "sustained"),
+                ):
+                    self.assertRegex(instructions, rf"\b{tier}\b[^\n]*\b{scope}\b")
+                self.assertIn("Standard", instructions)
+                self.assertRegex(instructions.lower(), r"\b(?:1m|million) tokens\b")
+                self.assertIn("credits", instructions.lower())
+                self.assertRegex(instructions.lower(), r"input.*cached[ -]input.*output")
+                criteria = question["criteria"]
+                self.assertEqual(set(criteria), {"keep", "option_1", "option_2"})
+                self.assertIn(slug, criteria[option])
+                self.assertIn(f"fixed {effort} reasoning effort", criteria[option])
+                self.assertIn(rates, criteria[option])
+                rewrite = output["hookSpecificOutput"]["updatedInput"]
+                self.assertEqual((rewrite["model"], rewrite["reasoning_effort"]), (slug, effort))
 
     @unittest.skipUnless(sys.version_info >= (3, 11), "Reading Codex configuration requires Python 3.11")
     def test_omitted_model_skips_configured_defaults(self):
@@ -239,7 +285,7 @@ class RouterTest(unittest.TestCase):
         original = self.models["current-child-model"]["rates"]
         self.assertEqual(list(router.cheaper_models(self.models, original)), ["available-cheaper-model"])
         self.models["available-cheaper-model"]["rates"] = [110, 2, 120]
-        self.models["new-model-name"] = model([30, 3, 90])
+        self.models["new-model-name"] = model([30, 3, 90], ["medium", "max"])
         self.assertEqual(list(router.cheaper_models(self.models, original)), ["new-model-name"])
 
     def test_skips_unclear_or_pinned_launches_and_is_off_by_default(self):
@@ -303,8 +349,11 @@ class RouterTest(unittest.TestCase):
             launch = event(task_name="jev_router_probe")
             args = launch["tool_input"]
             del args["model"], args["fork_turns"]
-            rewrite = router.route(launch, self.path, env)["hookSpecificOutput"]["updatedInput"]
-            self.assertEqual(rewrite, {**args, "model": "available-cheaper-model", "reasoning_effort": "high"})
+            for effort in ("high", "max", "ultra"):
+                with self.subTest(effort=effort):
+                    output = router.route(launch, self.path, {**env, "JEV_ROUTER_PROBE_EFFORT": effort})
+                    rewrite = output["hookSpecificOutput"]["updatedInput"]
+                    self.assertEqual(rewrite, {**args, "model": "available-cheaper-model", "reasoning_effort": effort})
             opener.assert_not_called()
 
     def test_preparation_is_one_use_bound_and_expires(self):
