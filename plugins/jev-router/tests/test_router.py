@@ -43,9 +43,9 @@ def event(**kwargs):
     }
 
 
-def response(choice="option_1", probability=0.95, confidence=0.85, **fields):
+def response(choice="option_1", probability=0.95, **fields):
     return io.BytesIO(json.dumps({"answers": {"route": {
-        "type": "choice", "choice": choice, "confidence": confidence,
+        "type": "choice", "choice": choice,
         "probabilities": {choice: probability}, **fields,
     }}}).encode())
 
@@ -324,11 +324,29 @@ class RouterTest(unittest.TestCase):
             refresh.assert_not_called()
             self.assertEqual(json.loads(stdout.getvalue()), {})
 
-    def test_uncertainty_or_provider_error_keeps_original(self):
+    def test_routes_at_probability_cutoff_without_confidence_check(self):
         with patch.object(router, "build_opener") as opener:
-            for reply in [response(confidence=0.2), response(choice="invalid"), response(choice="keep")]:
-                opener.return_value.open.return_value = reply
-                self.assertEqual(router.route(self.prepared_event(), self.path, self.env), {})
+            for fields in ({}, {"confidence": 0.2}):
+                with self.subTest(**fields):
+                    opener.return_value.open.return_value = response(probability=0.80, **fields)
+                    output = router.route(self.prepared_event(), self.path, self.env)
+                    rewrite = output["hookSpecificOutput"]["updatedInput"]
+                    self.assertEqual((rewrite["model"], rewrite["reasoning_effort"]), ("available-cheaper-model", "ultra"))
+
+    def test_unusable_choice_or_provider_error_keeps_original(self):
+        replies = (
+            ("below cutoff", response(probability=0.7999)),
+            ("missing probability", response(probabilities={})),
+            ("non-numeric probability", response(probability="0.90")),
+            ("probability above one", response(probability=1.01)),
+            ("unknown option", response(choice="invalid")),
+            ("keep selected", response(choice="keep")),
+        )
+        with patch.object(router, "build_opener") as opener:
+            for case, reply in replies:
+                with self.subTest(case=case):
+                    opener.return_value.open.return_value = reply
+                    self.assertEqual(router.route(self.prepared_event(), self.path, self.env), {})
             opener.return_value.open.side_effect = TimeoutError()
             self.assertEqual(router.route(self.prepared_event(), self.path, self.env), {})
 

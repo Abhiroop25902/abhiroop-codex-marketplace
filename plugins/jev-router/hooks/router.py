@@ -156,10 +156,7 @@ def classify(task, candidates, key, *, original, original_rates, original_effort
     if answer.get("type") != "choice" or choice not in options:
         return None
     probability = answer["probabilities"][choice]
-    confidence = answer.get("confidence")
-    if not (type(probability) in (int, float) and 0.85 <= probability <= 1):
-        return None
-    if not (type(confidence) in (int, float) and 0.70 <= confidence <= 1):
+    if not (type(probability) in (int, float) and 0.80 <= probability <= 1):
         return None
     return options[choice]
 

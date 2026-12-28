@@ -46,7 +46,7 @@ Jev checks local configuration files, including saved profiles and the default a
 
 Use `jev-router:route-subagents` from the skill picker for help preparing an eligible launch and checking its result. In `route` mode, the trusted startup hook adds a short reminder and the preparation command for that session. Review the hooks again after an update changes a hook script.
 
-A synchronous TypeSafe call has a short timeout. Codex proceeds with its original launch if Jev chooses `keep`, times out, or returns an uncertain result.
+The router switches to Jev’s selected cheaper model when its probability is at least 80%. Codex proceeds with the original launch if Jev selects `keep`, the selected probability is below 80%, or the TypeSafe request fails, times out, or returns an unusable response.
 
 Jev receives a separate task summary, a capability guide, and Standard token rates for the baseline and eligible alternatives. Include the task's scope and required checks so Jev can judge the work across model tiers. Codex keeps the full child brief in the spawn, which Desktop can send to the hook as an opaque value. When preparing a summary for a spawn that omits `model`, omit the model from the preparation payload too. The summary can appear in the parent session's tool history and a temporary local file. Decision logs contain model choices and timing only.
 
