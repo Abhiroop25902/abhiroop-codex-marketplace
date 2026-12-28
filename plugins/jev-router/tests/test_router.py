@@ -54,11 +54,24 @@ class RouterTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name)
+        self.path = Path(directory.name).resolve()
         temp_path = patch.object(router, "preparation_dir", return_value=self.path / "prepare")
         temp_path.start()
         self.addCleanup(temp_path.stop)
-        self.env = {"JEV_ROUTER_MODE": "route", "TYPESAFE_API_KEY": "test-key"}
+        self.user_config = self.path / "codex-home" / "config.toml"
+        self.cwd = self.path / "workspace" / "project"
+        self.workspace_config = self.cwd.parent / ".codex" / "config.toml"
+        self.user_config.parent.mkdir()
+        self.cwd.mkdir(parents=True)
+        self.workspace_config.parent.mkdir()
+        (self.cwd.parent / ".git").mkdir()
+        self.env = {
+            "JEV_ROUTER_MODE": "route", "TYPESAFE_API_KEY": "test-key",
+            "CODEX_HOME": str(self.user_config.parent), "ProgramData": str(self.path / "program-data"),
+        }
+        system_config = patch.object(router, "SYSTEM_CONFIG_DIR", self.path / "system-config")
+        system_config.start()
+        self.addCleanup(system_config.stop)
         self.models = {
             "current-child-model": model([100, 10, 600]),
             "available-cheaper-model": model([20, 2, 120], ["high"], "high"),
@@ -74,16 +87,19 @@ class RouterTest(unittest.TestCase):
         return "find_files_" + suffix
 
     def prepared_event(self, **kwargs):
-        return event(task_name=self.prepare_task_name(model="current-child-model"), **kwargs)
+        launch = event(task_name=self.prepare_task_name(model="current-child-model"), **kwargs)
+        launch["cwd"] = str(self.cwd)
+        return launch
 
     def prepared_event_with_default_model(self, **kwargs):
         launch = event(task_name=self.prepare_task_name(), **kwargs)
         launch["model"] = "current-child-model"
+        launch["cwd"] = str(self.cwd)
         del launch["tool_input"]["model"], launch["tool_input"]["reasoning_effort"]
         return launch
 
     def test_route_only_changes_model_and_effort_and_sends_task(self):
-        inherit_env = {**self.env, "JEV_ROUTER_SUBAGENT_BASELINE": "inherit"}
+        self.user_config.write_text('model = "current-child-model"\n[agents]\nmax_threads = 4\n')
         full_history = self.prepared_event_with_default_model(environment_ids=["local"])
         del full_history["tool_input"]["fork_turns"]
         cases = [
@@ -91,8 +107,8 @@ class RouterTest(unittest.TestCase):
                 self.prepared_event(environment_ids=["local"]),
                 {**self.env, "JEV_ROUTER_SUBAGENT_BASELINE": "unknown-model"},
             ),
-            (self.prepared_event_with_default_model(environment_ids=["local"]), inherit_env),
-            (full_history, inherit_env),
+            (self.prepared_event_with_default_model(environment_ids=["local"]), self.env),
+            (full_history, self.env),
         ]
         for launch, env in cases:
             args = launch["tool_input"]
@@ -100,6 +116,8 @@ class RouterTest(unittest.TestCase):
                 self.subTest(model_in_spawn="model" in args, fork_turns=args.get("fork_turns")),
                 patch.object(router, "build_opener") as opener,
             ):
+                if "model" not in args and sys.version_info < (3, 11):
+                    self.skipTest("Reading Codex configuration requires Python 3.11")
                 request = opener.return_value.open
                 request.return_value = response()
                 output = router.route(launch, self.path, env)
@@ -110,6 +128,7 @@ class RouterTest(unittest.TestCase):
                 self.assertEqual(json.loads(body)["state"], {"task": TASK})
                 self.assertNotIn(args["message"], body)
                 self.assertNotIn(args["task_name"], body)
+                self.assertNotIn(launch["cwd"], body)
                 outcome = output["hookSpecificOutput"]
                 self.assertEqual(outcome["permissionDecision"], "allow")
                 self.assertEqual(outcome["updatedInput"], {
@@ -120,22 +139,73 @@ class RouterTest(unittest.TestCase):
         self.assertNotIn(TASK, log)
         self.assertNotIn("test-key", log)
 
-    def test_configured_subagent_model_takes_precedence_over_parent_model(self):
-        launch = self.prepared_event_with_default_model()
-        launch["model"] = "available-cheaper-model"
-        env = {**self.env, "JEV_ROUTER_SUBAGENT_BASELINE": "current-child-model"}
+    @unittest.skipUnless(sys.version_info >= (3, 11), "Reading Codex configuration requires Python 3.11")
+    def test_omitted_model_skips_configured_defaults(self):
+        default = 'default_subagent_model = "costs-the-same"\n'
+        custom_role = self.workspace_config.parent / "agents" / "nested" / "custom.toml"
+        custom_role.parent.mkdir(parents=True)
+        with patch.object(router, "build_opener") as opener:
+            for path, settings in (
+                (self.user_config, "[agents]\n" + default),
+                (self.workspace_config, "[agents]\n" + default),
+                (self.user_config, "[profiles.example.agents]\n" + default),
+                (self.user_config.with_name("example.config.toml"), "[agents]\n" + default),
+                (self.user_config, '[agents.default]\ndescription = "Custom default"\n'),
+                (custom_role, 'name = "default"\n'),
+            ):
+                with self.subTest(path=path, settings=settings):
+                    path.write_text(settings)
+                    try:
+                        for env in (self.env, {**self.env, "JEV_ROUTER_SUBAGENT_BASELINE": "inherit"}):
+                            self.assertEqual(router.route(self.prepared_event_with_default_model(), self.path, env), {})
+                    finally:
+                        path.unlink()
+            opener.assert_not_called()
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "Reading Codex configuration requires Python 3.11")
+    def test_omitted_model_skips_if_configuration_cannot_be_read(self):
+        self.user_config.write_text("[invalid")
+        with patch.object(router, "build_opener") as opener:
+            self.assertEqual(router.route(self.prepared_event_with_default_model(), self.path, self.env), {})
+
+            self.user_config.write_text('model = "current-child-model"\n')
+            read_toml = router.read_toml
+
+            def read_config(path):
+                if path == self.user_config:
+                    raise PermissionError("Cannot read user config")
+                return read_toml(path)
+
+            with patch.object(router, "read_toml", side_effect=read_config):
+                self.assertEqual(router.route(self.prepared_event_with_default_model(), self.path, self.env), {})
+            opener.assert_not_called()
+
+    def test_explicit_model_routes_despite_configuration_overrides_or_errors(self):
+        self.user_config.write_text("[invalid")
+        self.workspace_config.write_text('[agents]\ndefault_subagent_model = "available-cheaper-model"\n')
         with patch.object(router, "build_opener") as opener:
             opener.return_value.open.return_value = response()
-            output = router.route(launch, self.path, env)
-
+            output = router.route(self.prepared_event(), self.path, self.env)
         self.assertEqual(output["hookSpecificOutput"]["updatedInput"]["model"], "available-cheaper-model")
-        record = json.loads((self.path / "decisions.jsonl").read_text())
-        self.assertEqual(record["original_model"], "current-child-model")
 
-    def test_skips_default_model_when_baseline_is_unresolved(self):
+    def test_omitted_model_skips_if_toml_parser_is_unavailable(self):
+        with patch.object(router, "tomllib", None), patch.object(router, "build_opener") as opener:
+            self.assertEqual(router.route(self.prepared_event_with_default_model(), self.path, self.env), {})
+            opener.assert_not_called()
+
+    def test_legacy_explicit_baseline_opts_out_of_omitted_model_routing(self):
         with patch.object(router, "build_opener") as opener:
-            for env in (self.env, {**self.env, "JEV_ROUTER_SUBAGENT_BASELINE": "unknown-model"}):
-                self.assertEqual(router.route(self.prepared_event_with_default_model(), self.path, env), {})
+            for baseline in ("current-child-model", "unknown-model"):
+                with self.subTest(baseline=baseline):
+                    env = {**self.env, "JEV_ROUTER_SUBAGENT_BASELINE": baseline}
+                    self.assertEqual(router.route(self.prepared_event_with_default_model(), self.path, env), {})
+            opener.assert_not_called()
+
+    def test_skips_default_model_when_parent_is_unpriced(self):
+        launch = self.prepared_event_with_default_model()
+        launch["model"] = "a-different-root"
+        with patch.object(router, "build_opener") as opener:
+            self.assertEqual(router.route(launch, self.path, self.env), {})
             opener.assert_not_called()
 
     def test_skips_invalid_explicit_model_even_with_resolvable_baseline(self):

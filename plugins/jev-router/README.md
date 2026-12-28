@@ -10,17 +10,15 @@ Jev Router asks TypeSafe's Jev to choose a suitable lower-cost model for eligibl
 codex plugin add jev-router@abhiroop-codex-marketplace
 ```
 
-The hooks require Python 3.10+ on the Codex process's `PATH`. No extra Python packages are needed.
+The hooks require Python 3.10+ on the Codex process's `PATH`. Routing launches that omit `model` requires Python 3.11+ to read Codex settings. No extra Python packages are needed.
 
 ## Configure Jev Router
 
-Add the following to `~/.codex/.env`:
+Add these settings to `~/.codex/.env`.
 
 ```dotenv
 TYPESAFE_API_KEY=your_typesafe_api_key
 JEV_ROUTER_MODE=route
-# Uncomment if unnamed subagents inherit the parent model.
-# JEV_ROUTER_SUBAGENT_BASELINE=inherit
 ```
 
 Replace the placeholder with your TypeSafe API key and choose a routing mode.
@@ -30,9 +28,19 @@ Replace the placeholder with your TypeSafe API key and choose a routing mode.
 | Unset or `off` | Let Codex select the model. The plugin makes no TypeSafe API calls. |
 | `route` | Ask Jev about eligible calls and apply a qualifying lower-cost route. TypeSafe API usage may incur charges. |
 
-For launches that omit `model`, set `JEV_ROUTER_SUBAGENT_BASELINE` to the effective default model slug from `[agents].default_subagent_model`, or to `inherit` if unnamed children always inherit the active parent model. Use this setting only in local sessions on the OpenAI provider where that rule holds. Leave it unset if a profile, workspace, or default agent role can select a different child model. The hook receives the active parent model, so the setting identifies which baseline is safe to compare. Explicit child models work without this setting.
-
 Fully restart the desktop app or IDE extension after editing `.env`, then open a fresh local Codex session. Review and trust the plugin hooks in **Settings → Hooks** on desktop or with `/hooks` in the CLI. Restart again after changing the key or mode so the Codex process loads the new values.
+
+### Launches that omit `model`
+
+In a local Codex Desktop session, set `JEV_ROUTER_MODE=route`. To enable routing for launches that omit `model`, remove `default_subagent_model` from `[agents]` in the Codex configuration that applies to your session. After changing either setting, restart Codex Desktop and open a fresh chat.
+
+| Codex setup | What happens when the launch omits `model` |
+| --- | --- |
+| A separate model is configured for subagents | Codex uses the configured model. Jev skips the TypeSafe request. |
+| No separate model is configured for subagents | Jev uses the current chat's model as the price benchmark and asks TypeSafe if a cheaper compatible model is available and a routing summary is ready. |
+| The applicable local settings are unclear | Codex handles the launch. Jev skips the TypeSafe request. |
+
+Jev checks local configuration files, including saved profiles and the default agent role. A separate model in a saved profile can cause Jev to skip the request because the hook cannot tell which profile is active. Some CLI, per-session, and managed overrides are visible only to Codex at runtime.
 
 ## How routing works
 

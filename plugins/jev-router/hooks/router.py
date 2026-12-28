@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,8 +16,14 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import catalog
 
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
+
 
 API_URL = "https://api.typesafe.ai/v1/systemone"
+SYSTEM_CONFIG_DIR = Path("/etc/codex")
 JEV_MODEL = "jev-1.16.0"
 SPAWN_NAMES = {
     "Agent", "spawn_agent", "collaboration.spawn_agent", "collaborationspawn_agent",
@@ -182,6 +189,75 @@ def claim(task_name, session_id, model):
         return None
 
 
+def read_toml(path):
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return {}
+    if not stat.S_ISREG(mode):
+        raise ValueError("Codex config is not a regular file")
+    with path.open("rb") as stream:
+        content = stream.read(MAX_EVENT_BYTES + 1)
+    if len(content) > MAX_EVENT_BYTES:
+        raise ValueError("Codex config is too large to check")
+    return tomllib.loads(content.decode("utf-8"))
+
+
+def raise_walk_error(error):
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
+def parent_is_baseline(cwd, env):
+    if tomllib is None or not isinstance(cwd, str):
+        return False
+    workspace = Path(cwd)
+    if not workspace.is_absolute():
+        return False
+    home = Path(env["CODEX_HOME"]).expanduser() if env.get("CODEX_HOME") else Path.home() / ".codex"
+    system = SYSTEM_CONFIG_DIR
+    if os.name == "nt":
+        system = Path(env.get("ProgramData", r"C:\ProgramData")) / "OpenAI" / "Codex"
+    if not home.is_absolute() or not system.is_absolute():
+        return False
+    try:
+        resolved_workspace = workspace.resolve(strict=True)
+        if not resolved_workspace.is_dir():
+            return False
+        roots = {home, system}
+        for directory in (workspace, resolved_workspace):
+            roots.update(parent / ".codex" for parent in (directory, *directory.parents))
+        # shortcut: hooks only expose the parent model, use the resolved child default when Codex makes it available.
+        configs = [root / "config.toml" for root in roots]
+        configs.extend(path for path in home.iterdir() if path.name.endswith(".config.toml"))
+        configs.extend((system / "managed_config.toml", system / "requirements.toml"))
+        for path in configs:
+            config = read_toml(path)
+            profiles = config.get("profiles", {})
+            if not isinstance(profiles, dict):
+                return False
+            for layer in (config, *profiles.values()):
+                if not isinstance(layer, dict):
+                    return False
+                agents = layer.get("agents", {})
+                if not isinstance(agents, dict) or {"default_subagent_model", "default"} & agents.keys():
+                    return False
+                if layer.get("model_provider", "openai") != "openai" or any(
+                    key in layer for key in ("openai_base_url", "model_catalog_json", "config_server")
+                ):
+                    return False
+        for root in roots:
+            for directory, _, files in os.walk(root / "agents", onerror=raise_walk_error):
+                for name in files:
+                    if not name.endswith(".toml"):
+                        continue
+                    if name == "default.toml" or read_toml(Path(directory) / name).get("name") == "default":
+                        return False
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
 def guidance(event, env):
     session_id = event.get("session_id") if isinstance(event, dict) else None
     if env.get("JEV_ROUTER_MODE") != "route" or not isinstance(session_id, str) or not session_id:
@@ -191,7 +267,7 @@ def guidance(event, env):
     instructions = (
         "When already delegating, prefer an isolated subagent if a short brief is enough. "
         "Keep inherited history when the task needs it. See the jev-router:route-subagents skill. "
-        "For an eligible spawn with an explicit model or a configured routing baseline, invoke "
+        "For an eligible spawn that specifies a model or uses the parent's model by default, invoke "
         f"{command} with JSON on stdin containing session_id={json.dumps(session_id)}, "
         "and task (a concise routing summary for TypeSafe). Include model only if the spawn "
         "specifies a model. Append the returned task_name_suffix to task_name with an underscore. "
@@ -257,13 +333,14 @@ def route(event, data_dir, env):
     else:
         key = env.get("TYPESAFE_API_KEY")
         task_name = args.get("task_name")
-        if not key or not isinstance(task_name, str) or task_name.startswith("keep_"):
+        if not key or not isinstance(task_name, str) or task_name.startswith("keep_") or not TOKEN.search(task_name):
             return {}
-        # The hook reports the parent model, but cannot tell us the effective Codex subagent default.
-        baseline = env.get("JEV_ROUTER_SUBAGENT_BASELINE")
-        original = requested or (parent_model if baseline == "inherit" else baseline)
-        if not original:
-            return {}
+        original = requested
+        if requested is None:
+            legacy_baseline = env.get("JEV_ROUTER_SUBAGENT_BASELINE", "")
+            if not parent_model or legacy_baseline not in ("", "inherit") or not parent_is_baseline(event.get("cwd"), env):
+                return {}
+            original = parent_model
         snapshot = catalog.read_snapshot(data_dir)
         models = (snapshot or {}).get("models", {})
         source = models.get(original)
