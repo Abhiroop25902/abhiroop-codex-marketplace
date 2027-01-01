@@ -10,8 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta
 from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import catalog
@@ -33,7 +35,9 @@ ROUTING_EFFORTS = ("ultra", "max")
 PROBE_EFFORTS = ("none", "minimal", "low", "medium", "high", "max", "ultra")
 MAX_EVENT_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024
-MAX_LOG_BYTES = 1024 * 1024
+ROUTING_CUTOFF = 0.80
+LOG_DAYS = 30
+LOG_DATE_FORMAT = "%d_%m_%Y.log"
 PREPARATION_TTL = 300
 TOKEN = re.compile(r"(?:^|_)jv_([a-f0-9]{32})$")
 
@@ -116,7 +120,11 @@ def format_rates(rates):
     return " / ".join(str(rate).removesuffix(".0") for rate in rates)
 
 
-def classify(task, candidates, key, *, original, original_rates, original_effort=None):
+def valid_probability(value):
+    return type(value) in (int, float) and 0 <= value <= 1
+
+
+def classify(task, candidates, key, record, *, original, original_rates, original_effort):
     keep_effort = f" with {original_effort} reasoning effort" if original_effort else ""
     criteria = {
         "keep": (
@@ -133,7 +141,7 @@ def classify(task, candidates, key, *, original, original_rates, original_effort
         criteria[option] = (
             f"{slug} with fixed {effort} reasoning effort. Rates: {format_rates(model['rates'])}."
         )
-        options[option] = (slug, effort)
+        options[option] = {"model": slug, "effort": effort, "rates": model["rates"]}
     body = {
         "model": JEV_MODEL,
         "state": {"task": task},
@@ -147,18 +155,52 @@ def classify(task, candidates, key, *, original, original_rates, original_effort
     }
     req = Request(API_URL, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     req.add_unredirected_header("Authorization", f"Bearer {key}")
-    with build_opener(NoRedirect()).open(req, timeout=1.5) as response:
-        raw = response.read(MAX_RESPONSE_BYTES + 1)
+    record.update(jev_model=JEV_MODEL, cutoff=ROUTING_CUTOFF, options=options, classifier_attempted=True)
+    try:
+        with build_opener(NoRedirect()).open(req, timeout=1.5) as response:
+            status = getattr(response, "status", None)
+            if type(status) is int:
+                record["http_status"] = status
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+    except HTTPError as error:
+        record["http_status"] = error.code
+        return None, "http_error"
+    except URLError as error:
+        return None, "timeout" if isinstance(error.reason, TimeoutError) else "network_error"
+    except TimeoutError:
+        return None, "timeout"
+    except (HTTPException, OSError):
+        return None, "network_error"
     if len(raw) > MAX_RESPONSE_BYTES:
-        return None
-    answer = json.loads(raw)["answers"]["route"]
+        return None, "invalid_response"
+    try:
+        answer = json.loads(raw)["answers"]["route"]
+    except (KeyError, TypeError, ValueError):
+        return None, "invalid_response"
+    if not isinstance(answer, dict) or answer.get("type") != "choice":
+        return None, "invalid_response"
     choice = answer.get("choice")
-    if answer.get("type") != "choice" or choice not in options:
-        return None
-    probability = answer["probabilities"][choice]
-    if not (type(probability) in (int, float) and 0.80 <= probability <= 1):
-        return None
-    return options[choice]
+    if not isinstance(choice, str) or choice not in criteria:
+        return None, "invalid_response"
+    record["selected_option"] = choice
+    confidence = answer.get("confidence")
+    if valid_probability(confidence):
+        record["confidence"] = confidence
+    probabilities = answer.get("probabilities")
+    if isinstance(probabilities, dict):
+        record["probabilities"] = {
+            option: probabilities[option] for option in criteria
+            if valid_probability(probabilities.get(option))
+        }
+    if choice == "keep":
+        return None, "explicit_keep"
+    probability = record.get("probabilities", {}).get(choice)
+    if probability is None:
+        return None, "invalid_response"
+    if probability < ROUTING_CUTOFF:
+        return None, "below_cutoff"
+    selected = options[choice]
+    return (selected["model"], selected["effort"]), "accepted"
 
 
 def preparation_dir():
@@ -303,95 +345,163 @@ def guidance(event, env):
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": instructions}}
 
 
-def log_decision(data_dir, mode, original, choice, started):
-    path = data_dir / "decisions.jsonl"
-    record = {
-        "timestamp": time.time(),
-        "elapsed_ms": round((time.monotonic() - started) * 1000),
-        "mode": mode,
-        "original_model": original,
-        "decision": "keep",
-    }
-    if choice:
-        record.update(decision="candidate", model=choice[0], effort=choice[1])
+def append_log(path, data=b""):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.parent.is_symlink() or path.is_symlink():
+        raise OSError("Log paths must not be symbolic links")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "ab", buffering=0) as log:
+        if not stat.S_ISREG(os.fstat(log.fileno()).st_mode):
+            raise OSError("Log file must be a regular file")
+        if data:
+            log.write(data)
+
+
+def maintain_logs(data_dir):
+    today = datetime.now().astimezone().date()
+    log_dir = data_dir / "logs"
     try:
-        if path.exists() and path.stat().st_size >= MAX_LOG_BYTES:
+        append_log(log_dir / today.strftime(LOG_DATE_FORMAT))
+    except OSError:
+        pass
+    oldest = today - timedelta(days=LOG_DAYS - 1)
+    try:
+        if log_dir.is_symlink():
             return
-        data_dir.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(record) + "\n")
+        for path in log_dir.iterdir():
+            try:
+                day = datetime.strptime(path.name, LOG_DATE_FORMAT).date()
+                if (
+                    day.strftime(LOG_DATE_FORMAT) == path.name
+                    and day < oldest
+                    and stat.S_ISREG(path.lstat().st_mode)
+                ):
+                    path.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                continue
     except OSError:
         return
+
+
+def log_decision(data_dir, record, started):
+    now = datetime.now().astimezone()
+    record["timestamp"] = now.isoformat(timespec="milliseconds")
+    record["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+    try:
+        line = (json.dumps(record, allow_nan=False) + "\n").encode()
+        append_log(data_dir / "logs" / now.strftime(LOG_DATE_FORMAT), line)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def log_identifier(value):
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,256}", value):
+        return value
+    return None
+
+
+def choose_route(event, args, data_dir, env, record):
+    tool_name = event.get("tool_name")
+    if not isinstance(tool_name, str) or tool_name not in SPAWN_NAMES:
+        return None, "unsupported_tool"
+    if not isinstance(args, dict):
+        return None, "invalid_tool_input"
+    if args.get("agent_type"):
+        return None, "named_role"
+    if args.get("service_tier") not in (None, "standard", "default"):
+        return None, "unsupported_service_tier"
+    fork_turns = args.get("fork_turns", "all")
+    is_v2 = "fork_context" not in args and fork_turns in ("all", "none")
+    is_v1 = args.get("fork_context") is False and "fork_turns" not in args
+    if not (is_v2 or is_v1):
+        return None, "unsupported_fork"
+    record["fork_turns"] = fork_turns if is_v2 else "none"
+    requested = args.get("model")
+    if "model" in args and not (isinstance(requested, str) and requested.strip()):
+        return None, "invalid_requested_model"
+    parent_model = event.get("model")
+    if not isinstance(parent_model, str):
+        parent_model = None
+    if record["mode"] == "probe":
+        if not is_v2 or args.get("task_name") != "jev_router_probe":
+            return None, "not_probe_launch"
+        original = requested or parent_model
+        record["original_model"] = log_identifier(original)
+        target = env.get("JEV_ROUTER_PROBE_MODEL", "")
+        effort = env.get("JEV_ROUTER_PROBE_EFFORT")
+        if target == original or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,99}", target) or effort not in PROBE_EFFORTS:
+            return None, "invalid_probe_target"
+        return (target, effort), "probe"
+
+    task_name = args.get("task_name")
+    if isinstance(task_name, str) and task_name.startswith("keep_"):
+        return None, "pinned"
+    if not isinstance(task_name, str) or not TOKEN.search(task_name):
+        return None, "missing_preparation"
+    key = env.get("TYPESAFE_API_KEY")
+    if not key:
+        return None, "missing_api_key"
+    original = requested
+    if requested is None:
+        legacy_baseline = env.get("JEV_ROUTER_SUBAGENT_BASELINE", "")
+        if not parent_model or legacy_baseline not in ("", "inherit") or not parent_is_baseline(event.get("cwd"), env):
+            return None, "unresolved_baseline"
+        original = parent_model
+    record["original_model"] = log_identifier(original)
+    snapshot = catalog.read_snapshot(data_dir)
+    if not snapshot:
+        return None, "unavailable_catalog"
+    record["catalog_fetched_at"] = snapshot.get("fetched_at")
+    models = snapshot["models"]
+    source = models.get(original)
+    if not source:
+        return None, "unpriced_baseline"
+    original_rates = source.get("rates")
+    original_effort = args.get("reasoning_effort")
+    if original_effort not in source["efforts"]:
+        original_effort = None
+    record.update(original_rates=original_rates, original_effort=original_effort)
+    parent = models.get(parent_model, {}) if is_v2 and fork_turns == "all" else None
+    candidates = cheaper_models(models, original_rates, parent)
+    if not candidates:
+        return None, "no_compatible_candidate"
+    task = claim(task_name, event.get("session_id"), requested)
+    if not task:
+        return None, "preparation_unavailable"
+    return classify(
+        task, candidates, key, record, original=original, original_rates=original_rates,
+        original_effort=original_effort,
+    )
 
 
 def route(event, data_dir, env):
     started = time.monotonic()
     mode = env.get("JEV_ROUTER_MODE", "off")
-    if mode not in ("route", "probe") or not isinstance(event, dict):
+    if mode not in ("route", "probe") or not isinstance(event, dict) or event.get("hook_event_name") != "PreToolUse":
         return {}
-    tool_name = event.get("tool_name")
     args = event.get("tool_input")
-    if not isinstance(tool_name, str) or tool_name not in SPAWN_NAMES:
-        return {}
-    if event.get("hook_event_name") != "PreToolUse" or not isinstance(args, dict):
-        return {}
-    if args.get("agent_type") or args.get("service_tier") not in (None, "standard", "default"):
-        return {}
-    fork_turns = args.get("fork_turns", "all")
-    is_v2 = "fork_context" not in args and fork_turns in ("all", "none")
-    is_v1 = args.get("fork_context") is False and "fork_turns" not in args
-    if not (is_v2 or is_v1):
-        return {}
-    requested = args.get("model")
-    if "model" in args and not (isinstance(requested, str) and requested.strip()):
-        return {}
-    parent_model = event.get("model")
-    if not isinstance(parent_model, str):
-        parent_model = None
-    if mode == "probe":
-        if not is_v2 or args.get("task_name") != "jev_router_probe":
-            return {}
-        original = requested or parent_model
-        target = env.get("JEV_ROUTER_PROBE_MODEL", "")
-        effort = env.get("JEV_ROUTER_PROBE_EFFORT")
-        if target == original or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,99}", target) or effort not in PROBE_EFFORTS:
-            return {}
-        choice = (target, effort)
+    record = {"mode": mode, "classifier_attempted": False}
+    for field, value in (
+        ("session_id", event.get("session_id")),
+        ("tool_call_id", event.get("tool_call_id") or event.get("tool_use_id")),
+        ("tool_name", event.get("tool_name")),
+        ("parent_model", event.get("model")),
+        ("requested_model", args.get("model") if isinstance(args, dict) else None),
+    ):
+        identifier = log_identifier(value)
+        if identifier:
+            record[field] = identifier
+    try:
+        choice, reason = choose_route(event, args, data_dir, env, record)
+    except Exception:
+        choice, reason = None, "internal_error"
+    record["reason"] = reason
+    if choice:
+        record.update(decision="candidate", model=choice[0], effort=choice[1])
     else:
-        key = env.get("TYPESAFE_API_KEY")
-        task_name = args.get("task_name")
-        if not key or not isinstance(task_name, str) or task_name.startswith("keep_") or not TOKEN.search(task_name):
-            return {}
-        original = requested
-        if requested is None:
-            legacy_baseline = env.get("JEV_ROUTER_SUBAGENT_BASELINE", "")
-            if not parent_model or legacy_baseline not in ("", "inherit") or not parent_is_baseline(event.get("cwd"), env):
-                return {}
-            original = parent_model
-        snapshot = catalog.read_snapshot(data_dir)
-        models = (snapshot or {}).get("models", {})
-        source = models.get(original)
-        if not source:
-            return {}
-        parent = models.get(parent_model, {}) if is_v2 and fork_turns == "all" else None
-        original_rates = source.get("rates")
-        candidates = cheaper_models(models, original_rates, parent)
-        if not candidates:
-            return {}
-        task = claim(task_name, event.get("session_id"), requested)
-        if not task:
-            return {}
-        original_effort = args.get("reasoning_effort")
-        if original_effort not in source["efforts"]:
-            original_effort = None
-        try:
-            choice = classify(
-                task, candidates, key, original=original, original_rates=original_rates,
-                original_effort=original_effort,
-            )
-        except (HTTPException, KeyError, OSError, TypeError, ValueError):
-            choice = None
-    log_decision(data_dir, mode, original, choice, started)
+        record["decision"] = "keep" if record["classifier_attempted"] else "skip"
+    log_decision(data_dir, record, started)
     if not choice:
         return {}
     return {
@@ -424,7 +534,12 @@ def main():
             if len(event) <= MAX_EVENT_BYTES:
                 data = json.loads(event)
                 if isinstance(data, dict):
-                    result = prepare(data) if command == ["prepare"] else guidance(data, os.environ)
+                    if command == ["prepare"]:
+                        result = prepare(data)
+                    else:
+                        if data_dir:
+                            maintain_logs(Path(data_dir))
+                        result = guidance(data, os.environ)
     except Exception:
         # Router failure should leave Codex's requested launch intact.
         result = {}

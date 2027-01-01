@@ -48,7 +48,7 @@ Use `jev-router:route-subagents` from the skill picker for help preparing an eli
 
 The router switches to Jev’s selected cheaper model when its probability is at least 80%. Codex proceeds with the original launch if Jev selects `keep`, the selected probability is below 80%, or the TypeSafe request fails, times out, or returns an unusable response.
 
-Jev receives a separate task summary, a capability guide, and Standard token rates for the baseline and eligible alternatives. Include the task's scope and required checks so Jev can judge the work across model tiers. Codex keeps the full child brief in the spawn, which Desktop can send to the hook as an opaque value. When preparing a summary for a spawn that omits `model`, omit the model from the preparation payload too. The summary can appear in the parent session's tool history and a temporary local file. Decision logs contain model choices and timing only.
+Jev receives a separate task summary, a capability guide, and Standard token rates for the baseline and eligible alternatives. Include the task's scope and required checks so Jev can judge the work across model tiers. Codex keeps the full child brief in the spawn, which Desktop can send to the hook as an opaque value. When preparing a summary for a spawn that omits `model`, omit the model from the preparation payload too. The summary can appear in the parent session's tool history and a temporary local file. Local [decision logs](#decision-logs) record routing details and exclude task text and credentials.
 
 Jev chooses a model or keeps the original launch. The router assigns each alternative Ultra when the catalog supports it, otherwise Max. A model needs at least one of those efforts to be eligible. Ultra can delegate additional work, which can affect total usage.
 
@@ -57,6 +57,26 @@ On Desktop builds that support model overrides for full-history forks, Jev prese
 The preparation step needs a writable temporary directory. In a read-only sandbox, the spawn continues with its requested model if preparation cannot create the temporary record. Unused records expire after five minutes and are removed during a later preparation.
 
 The startup hook refreshes the local snapshot outside the spawn callback. Candidates must be no more expensive in each of uncached input, cached input, and output, with at least one lower rate. The comparison uses Standard Codex credit rates. Faster Codex speeds can change usage rates. Jev's API response time is separate. Published credit rates are a proxy for allowance use. Check results and retries before drawing conclusions about savings.
+
+## Decision logs
+
+Jev writes JSON Lines to `logs/DD_MM_YYYY.log` under its plugin data directory, normally `~/.codex/plugins/data/jev-router-abhiroop-codex-marketplace/`. Each filename uses the local calendar date, and each entry carries a timestamp with the local UTC offset.
+
+At `SessionStart`, the hook creates today's file and prunes daily logs older than the previous 29 local dates. If a session crosses midnight, the next log entry creates the new day's file on append. The 30-day rule limits the age of the logs. Daily files continue accepting entries beyond the old 1 MiB write cutoff. The existing `decisions.jsonl` remains available as legacy history.
+
+Entries include the outcome and reason, whether the hook attempted a TypeSafe call, and elapsed time. When available, they include the session and tool call IDs, the original and offered models with their effort and rates, the cutoff, the selected option, probabilities, confidence, and HTTP status. Task names, preparation tokens, and raw provider replies stay out of the log.
+
+| Example outcome | What happened |
+| --- | --- |
+| Explicit keep | TypeSafe chose `keep`. |
+| Below the cutoff | TypeSafe chose a cheaper model with a probability below 80%. |
+| Accepted | The router proposed a cheaper model and its fixed reasoning effort. |
+| Malformed response | TypeSafe returned an unusable answer. |
+| Request failed | An HTTP or network error led Codex to proceed with the original launch. |
+| Request timed out | The TypeSafe call timed out and Codex proceeded with the original launch. |
+| Skipped | The hook reached an eligibility check, such as missing preparation or no eligible candidate, and made no TypeSafe request. |
+
+To verify a route, check the spawned child's model and reasoning effort in Codex. The log records what the hook proposed.
 
 ## Verify locally
 
